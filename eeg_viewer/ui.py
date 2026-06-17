@@ -8,6 +8,7 @@ import numpy as np
 from .model import EEGDataModel
 from .plotting import configure_plotting, pg
 from .qt import QT_BINDING, QtCore, QtWidgets
+from .sleep_analysis import DEFAULT_SLEEP_EPOCH_SEC
 
 
 configure_plotting()
@@ -37,9 +38,10 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
         self.current_epoch = 0
         self.apply_filter = False
         self.spec_mode = "Spectrogram"
+        self.sleep_epoch_sec = DEFAULT_SLEEP_EPOCH_SEC
         self.auto_y_axis = True
-        self.manual_y_min = -100.0
-        self.manual_y_max = 100.0
+        self.selected_y_channel = None
+        self.channel_y_ranges = {}
 
         self.channel_states = {}
         self.channel_rows = []
@@ -47,10 +49,19 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
 
         self._ignore_slider = False
         self._ignore_channel_signal = False
+        self._ignore_y_signal = False
         self._hidden_channel_count = 0
 
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="EEGHeavyWorker")
+        self._load_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="EEGLoadWorker")
+        self._overview_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="EEGOverviewWorker")
         self._worker_queue = queue.Queue()
+        self._load_future = None
+        self._load_token = 0
+        self._is_loading = False
+        self._overview_future = None
+        self._overview_pending_snapshot = None
+        self._overview_token = 0
         self._heavy_future = None
         self._heavy_pending = False
         self._render_token = 0
@@ -81,8 +92,8 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
         root_layout.addWidget(splitter)
 
         left_panel = QtWidgets.QWidget()
-        left_panel.setMinimumWidth(280)
-        left_panel.setMaximumWidth(360)
+        left_panel.setMinimumWidth(320)
+        left_panel.setMaximumWidth(420)
         left_layout = QtWidgets.QVBoxLayout(left_panel)
         left_layout.setContentsMargins(8, 8, 8, 8)
         left_layout.setSpacing(8)
@@ -135,7 +146,7 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
         mode_row = QtWidgets.QHBoxLayout()
         mode_label = QtWidgets.QLabel("Spectrum Mode")
         self.mode_combo = QtWidgets.QComboBox()
-        self.mode_combo.addItems(["Spectrogram", "PSD"])
+        self.mode_combo.addItems(["Spectrogram", "PSD", "Sleep Bands"])
         mode_row.addWidget(mode_label)
         mode_row.addWidget(self.mode_combo, 1)
         left_layout.addLayout(mode_row)
@@ -154,7 +165,7 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
         left_layout.addLayout(yaxis_row)
 
         manual_y_row = QtWidgets.QHBoxLayout()
-        manual_y_label_min = QtWidgets.QLabel("Y Min:")
+        manual_y_label_min = QtWidgets.QLabel("Selected Ch Y Min:")
         self.y_min_spin = QtWidgets.QDoubleSpinBox()
         self.y_min_spin.setRange(-1000000, 1000000)
         self.y_min_spin.setValue(-100.0)
@@ -177,7 +188,7 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
         left_layout.addWidget(ch_title)
 
         self.channel_list = QtWidgets.QListWidget()
-        self.channel_list.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
+        self.channel_list.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         self.channel_list.setAlternatingRowColors(True)
         left_layout.addWidget(self.channel_list, 1)
 
@@ -274,6 +285,7 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
         self.y_max_spin.valueChanged.connect(self._on_manual_y_changed)
         self.fs_spin.valueChanged.connect(self._on_fs_changed)
         self.channel_list.itemChanged.connect(self._on_channel_item_changed)
+        self.channel_list.currentItemChanged.connect(self._on_channel_selection_changed)
         self.time_slider.valueChanged.connect(self._on_slider_value_changed)
         self.time_slider.sliderReleased.connect(self._on_slider_released)
 
@@ -301,6 +313,61 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
     def _set_header(self, text):
         self.header_label.setText(text)
 
+    def _set_loading_state(self, is_loading):
+        self._is_loading = bool(is_loading)
+        controls = [
+            self.btn_open,
+            self.btn_refresh,
+            self.btn_prev,
+            self.btn_next,
+            self.filter_checkbox,
+            self.bp_low_spin,
+            self.bp_high_spin,
+            self.notch_spin,
+            self.mode_combo,
+            self.ov_ch_combo,
+            self.auto_y_checkbox,
+            self.y_min_spin,
+            self.y_max_spin,
+            self.fs_spin,
+            self.channel_list,
+            self.time_slider,
+        ]
+        for control in controls:
+            control.setEnabled(not self._is_loading)
+        if not self._is_loading:
+            self.y_min_spin.setEnabled(not self.auto_y_axis)
+            self.y_max_spin.setEnabled(not self.auto_y_axis)
+
+    def _selected_y_channel(self):
+        item = self.channel_list.currentItem()
+        if item is not None:
+            return item.data(QtCore.Qt.UserRole) or item.text()
+        if self.selected_y_channel in self.model.channels:
+            return self.selected_y_channel
+        active = self._active_channels()
+        if active:
+            return active[0]
+        if self.model.channels:
+            return self.model.channels[0]
+        return None
+
+    def _channel_y_range(self, channel):
+        return self.channel_y_ranges.get(channel, (-100.0, 100.0))
+
+    def _sync_y_controls_from_selected_channel(self):
+        channel = self._selected_y_channel()
+        self.selected_y_channel = channel
+        self._ignore_y_signal = True
+        if channel is None:
+            self.y_min_spin.setValue(-100.0)
+            self.y_max_spin.setValue(100.0)
+        else:
+            y_min, y_max = self._channel_y_range(channel)
+            self.y_min_spin.setValue(float(y_min))
+            self.y_max_spin.setValue(float(y_max))
+        self._ignore_y_signal = False
+
     def _time_axis_label(self, channel):
         unit = self.model.get_channel_unit(channel)
         if unit == "unknown":
@@ -312,6 +379,20 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
         if unit == "unknown":
             return "PSD"
         return f"PSD ({unit}²/Hz)"
+
+    def _set_default_bottom_ticks(self, plot_widget):
+        try:
+            plot_widget.getPlotItem().getAxis("bottom").setTicks(None)
+        except Exception:
+            pass
+
+    def _format_ratio(self, value):
+        value = float(value)
+        if not np.isfinite(value):
+            return "n/a"
+        if value > 99.0:
+            return ">99"
+        return f"{value:.2f}"
 
     def _render_empty(self, message):
         self._set_header(f"EEG Data Viewer | {message}")
@@ -398,6 +479,12 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
             self.ov_ch_combo.addItem(label, ch)
             
         self._ignore_channel_signal = False
+        if self.channel_list.count() > 0:
+            selected_index = 0
+            if self.selected_y_channel in self.model.channels:
+                selected_index = self.model.channels.index(self.selected_y_channel)
+            self.channel_list.setCurrentRow(selected_index)
+        self._sync_y_controls_from_selected_channel()
 
     def _configure_slider(self, reset_to_start=False):
         if not self.model.has_data:
@@ -437,23 +524,84 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
         self._ignore_slider = False
 
     def load_data(self, data_file):
+        if self._is_loading:
+            self._set_status("Already loading a file")
+            return
+
+        data_file = str(data_file)
+        self._load_token += 1
+        token = self._load_token
+        self._render_token += 1
+        self._heavy_pending = False
+        self._set_loading_state(True)
+        self._set_header(f"EEG Data Viewer | Loading {Path(data_file).name}")
+        self._set_status("Loading data in background...")
+        self._mark_spectrum_stale("Loading...")
+
+        fs = self.model.fs
+        epoch_sec = self.model.epoch_sec
+        bp_band = self.model.bp_band
+        notch_freq = self.model.notch_freq
+        notch_q = self.model.notch_q
+
+        self._load_future = self._load_executor.submit(
+            self._load_model_in_worker,
+            data_file,
+            fs,
+            epoch_sec,
+            bp_band,
+            notch_freq,
+            notch_q,
+        )
+
+        def _done_callback(fut, load_token=token):
+            try:
+                model = fut.result()
+                self._worker_queue.put(("load_ok", load_token, model))
+            except Exception as exc:
+                self._worker_queue.put(("load_error", load_token, exc))
+
+        self._load_future.add_done_callback(_done_callback)
+
+    def _load_model_in_worker(self, data_file, fs, epoch_sec, bp_band, notch_freq, notch_q):
+        model = EEGDataModel(fs=fs, epoch_sec=epoch_sec, bp_band=bp_band, notch_freq=notch_freq, notch_q=notch_q)
         suffix = Path(str(data_file)).suffix.lower()
         if suffix == ".edf":
-            self.model.load_edf(data_file)
+            model.load_edf(data_file)
         else:
-            self.model.load_csv(data_file)
+            model.load_csv(data_file)
+        return model
+
+    def _apply_loaded_model(self, token, model):
+        if token != self._load_token:
+            return
+
+        old_model = self.model
+        self.model = model
+        try:
+            old_model.close()
+        except Exception:
+            pass
+        self.fs_spin.blockSignals(True)
+        self.fs_spin.setValue(int(round(self.model.fs)))
+        self.fs_spin.blockSignals(False)
         self.current_start_sec = self.model.time_start
         self.current_epoch = 0
 
         self.channel_states = {ch: (i < 2) for i, ch in enumerate(self.model.channels)}
         if self.model.channels and not any(self.channel_states.values()):
             self.channel_states[self.model.channels[0]] = True
+        self.channel_y_ranges = {ch: self.channel_y_ranges.get(ch, (-100.0, 100.0)) for ch in self.model.channels}
+        self.selected_y_channel = self.model.channels[0] if self.model.channels else None
 
         self._populate_channel_list()
         self._configure_slider(reset_to_start=True)
+        self._set_loading_state(False)
         self._request_render(heavy=True)
 
     def _request_render(self, heavy=True):
+        if self._is_loading:
+            return
         self._render_light()
         if heavy:
             self._render_token += 1
@@ -462,6 +610,9 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
             self._try_start_heavy_job()
 
     def _render_light(self):
+        if self._is_loading:
+            self._set_status("Loading data in background...")
+            return
         if not self.model.has_data:
             self._render_empty("Open a data file to start")
             return
@@ -490,9 +641,15 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
             
         if ov_channel:
             use_filtered_overview = self.apply_filter and self.model.has_filtered_channel(ov_channel)
-            ov_x, ov_y = self.model.get_overview(ov_channel, filtered=use_filtered_overview)
-            self.overview_curve.setData(ov_x, ov_y)
-            self.overview_plot.setTitle(f"Overview: {ov_channel} (normalized z-score)")
+            overview = self.model.get_cached_overview(ov_channel, filtered=use_filtered_overview)
+            if overview is not None:
+                ov_x, ov_y = overview
+                self.overview_curve.setData(ov_x, ov_y, connect="finite")
+                self.overview_plot.setTitle(f"Overview: {ov_channel} (normalized z-score)")
+            else:
+                self.overview_curve.setData([], [])
+                self.overview_plot.setTitle(f"Overview: {ov_channel} (building full overview...)")
+                self._request_overview(ov_channel, use_filtered_overview)
             self.overview_plot.setXRange(self.model.time_start, self.model.time_end, padding=0.0)
             self.overview_plot.setYRange(-4.5, 4.5, padding=0.0)
 
@@ -501,7 +658,11 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
             self.overview_region.setRegion((start_t, end_t))
 
         for row in self.channel_rows:
-            signal = self.model.get_signal_light(row.channel, filtered=self.apply_filter)[start_idx:end_idx]
+            try:
+                signal = self.model.get_signal_segment(row.channel, start_idx, end_idx, filtered=self.apply_filter)
+            except Exception as exc:
+                self._set_status(f"Failed to read signal window: {exc}")
+                return
             row.time_curve.setData(epoch_time, signal)
             row.time_plot.setLabel("left", self._time_axis_label(row.channel))
             row.time_plot.setLabel("bottom", "Time (s)")
@@ -516,8 +677,10 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
                 plot_y_min = y_min - pad
                 plot_y_max = y_max + pad
             else:
-                plot_y_min = self.manual_y_min
-                plot_y_max = self.manual_y_max
+                plot_y_min, plot_y_max = self._channel_y_range(row.channel)
+                if plot_y_max <= plot_y_min:
+                    plot_y_min = y_min - pad
+                    plot_y_max = y_max + pad
 
             row.time_plot.setXRange(float(epoch_time[0]), float(epoch_time[-1]), padding=0.0)
             row.time_plot.setYRange(plot_y_min, plot_y_max, padding=0.0)
@@ -530,15 +693,17 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
         hidden = f" | Hidden channels: {self._hidden_channel_count}" if self._hidden_channel_count else ""
         filter_flag = "ON" if self.apply_filter else "OFF"
         mode = self.spec_mode
+        analysis = f" | Sleep window: {self.sleep_epoch_sec:.0f}s" if mode == "Sleep Bands" else ""
         self._set_header(
             f"File: {file_name} | Epoch: {self.current_epoch + 1}/{self.model.total_epochs} | "
-            f"Window: {start_t:.2f}-{end_t:.2f}s | Filter: {filter_flag} | Mode: {mode}{hidden}"
+            f"Window: {start_t:.2f}-{end_t:.2f}s | Filter: {filter_flag} | Mode: {mode}{analysis}{hidden}"
         )
 
         if self._heavy_future is None and not self._heavy_pending:
             self._set_status("Ready")
         else:
-            self._set_status("Rendering spectrum in background...")
+            status = "Rendering sleep bands in background..." if self.spec_mode == "Sleep Bands" else "Rendering spectrum in background..."
+            self._set_status(status)
 
     def _mark_spectrum_stale(self, text):
         for row in self.channel_rows:
@@ -550,6 +715,8 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
             row.spec_placeholder.setPos(0.5, 0.5)
 
     def _collect_snapshot(self):
+        if self._is_loading:
+            return None
         if not self.model.has_data:
             return None
 
@@ -557,18 +724,23 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
         if not channels:
             return None
 
-        start_idx, end_idx, _, _ = self.model.get_epoch_indices(self.current_start_sec)
+        if self.spec_mode == "Sleep Bands":
+            start_idx, end_idx, _ = self.model.get_window_indices(self.current_start_sec, self.sleep_epoch_sec)
+        else:
+            start_idx, end_idx, _, _ = self.model.get_epoch_indices(self.current_start_sec)
         if end_idx <= start_idx:
             return None
 
         return {
             "token": self._render_token,
+            "model": self.model,
             "model_version": self.model.version,
             "channels": channels,
             "start_idx": int(start_idx),
             "end_idx": int(end_idx),
             "mode": self.spec_mode,
             "filtered": bool(self.apply_filter),
+            "sleep_epoch_sec": float(self.sleep_epoch_sec),
         }
 
     def _try_start_heavy_job(self):
@@ -596,7 +768,56 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
 
         self._heavy_future.add_done_callback(_done_callback)
 
+    def _request_overview(self, channel, filtered):
+        self._overview_token += 1
+        snapshot = {
+            "token": self._overview_token,
+            "model": self.model,
+            "model_version": self.model.version,
+            "channel": channel,
+            "filtered": bool(filtered),
+            "max_points": 30000,
+        }
+        self._overview_pending_snapshot = snapshot
+        self._try_start_overview_job()
+
+    def _try_start_overview_job(self):
+        if self._closed or self._is_loading:
+            return
+        if self._overview_future is not None:
+            return
+        snapshot = self._overview_pending_snapshot
+        if snapshot is None:
+            return
+        self._overview_pending_snapshot = None
+        self._overview_future = self._overview_executor.submit(self._compute_overview_payload, snapshot)
+
+        def _done_callback(fut, token=snapshot["token"]):
+            try:
+                payload = fut.result()
+                self._worker_queue.put(("overview_ok", token, payload))
+            except Exception as exc:
+                self._worker_queue.put(("overview_error", token, exc))
+
+        self._overview_future.add_done_callback(_done_callback)
+
+    def _compute_overview_payload(self, snapshot):
+        model = snapshot["model"]
+        overview = model.get_overview(
+            snapshot["channel"],
+            filtered=snapshot["filtered"],
+            max_points=snapshot["max_points"],
+        )
+        return {
+            "token": snapshot["token"],
+            "model_version": snapshot["model_version"],
+            "channel": snapshot["channel"],
+            "filtered": snapshot["filtered"],
+            "overview": overview,
+        }
+
     def _compute_heavy_payload(self, snapshot):
+        model = snapshot["model"]
         payload = {
             "token": snapshot["token"],
             "model_version": snapshot["model_version"],
@@ -605,21 +826,36 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
             "end_idx": snapshot["end_idx"],
             "mode": snapshot["mode"],
             "filtered": snapshot["filtered"],
+            "sleep_epoch_sec": snapshot["sleep_epoch_sec"],
             "spectra": {},
         }
 
         for ch in snapshot["channels"]:
-            segment = self.model.get_signal(ch, filtered=snapshot["filtered"])[snapshot["start_idx"]:snapshot["end_idx"]]
-            if len(segment) < 8 or np.allclose(segment, segment[0], atol=1e-5):
-                payload["spectra"][ch] = None
-                continue
-            payload["spectra"][ch] = self.model.get_spectrum(
+            segment = model.get_signal_segment(
                 ch,
                 snapshot["start_idx"],
                 snapshot["end_idx"],
                 filtered=snapshot["filtered"],
-                mode=snapshot["mode"],
             )
+            if len(segment) < 8 or np.allclose(segment, segment[0], atol=1e-5):
+                payload["spectra"][ch] = None
+                continue
+            if snapshot["mode"] == "Sleep Bands":
+                payload["spectra"][ch] = model.get_sleep_bands(
+                    ch,
+                    snapshot["start_idx"],
+                    snapshot["end_idx"],
+                    filtered=snapshot["filtered"],
+                    epoch_sec=snapshot["sleep_epoch_sec"],
+                )
+            else:
+                payload["spectra"][ch] = model.get_spectrum(
+                    ch,
+                    snapshot["start_idx"],
+                    snapshot["end_idx"],
+                    filtered=snapshot["filtered"],
+                    mode=snapshot["mode"],
+                )
         return payload
 
     def _drain_worker_queue(self):
@@ -631,14 +867,54 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
 
             if tag == "ok":
                 self._apply_heavy_payload(token, payload)
+            elif tag == "load_ok":
+                self._load_future = None
+                self._apply_loaded_model(token, payload)
+            elif tag == "load_error":
+                self._load_future = None
+                if token == self._load_token:
+                    self._set_loading_state(False)
+                    if self.model.has_data:
+                        self._request_render(heavy=True)
+                        self._set_status(f"Failed to load: {payload}")
+                    else:
+                        self._render_empty(f"Failed to load: {payload}")
+            elif tag == "overview_ok":
+                self._apply_overview_payload(token, payload)
+            elif tag == "overview_error":
+                self._set_status(f"Overview render failed: {payload}")
             else:
                 self._set_status(f"Background render failed: {payload}")
 
         if self._heavy_future is not None and self._heavy_future.done():
             self._heavy_future = None
 
+        if self._overview_future is not None and self._overview_future.done():
+            self._overview_future = None
+
         if self._heavy_future is None and self._heavy_pending:
             self._try_start_heavy_job()
+
+        if self._overview_future is None and self._overview_pending_snapshot is not None:
+            self._try_start_overview_job()
+
+    def _apply_overview_payload(self, token, payload):
+        if self._closed or self._is_loading:
+            return
+        if payload["model_version"] != self.model.version:
+            return
+        ov_channel = self.ov_ch_combo.currentData()
+        if payload["channel"] != ov_channel:
+            return
+        expected_filtered = bool(self.apply_filter and self.model.has_filtered_channel(ov_channel))
+        if bool(payload["filtered"]) != expected_filtered:
+            return
+
+        ov_x, ov_y = payload["overview"]
+        self.overview_curve.setData(ov_x, ov_y, connect="finite")
+        self.overview_plot.setTitle(f"Overview: {ov_channel} (normalized z-score)")
+        self.overview_plot.setXRange(self.model.time_start, self.model.time_end, padding=0.0)
+        self.overview_plot.setYRange(-4.5, 4.5, padding=0.0)
 
     def _apply_heavy_payload(self, token, payload):
         if self._closed:
@@ -651,7 +927,10 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
         if payload["mode"] != self.spec_mode:
             return
 
-        start_idx, end_idx, _, _ = self.model.get_epoch_indices(self.current_start_sec)
+        if self.spec_mode == "Sleep Bands":
+            start_idx, end_idx, _ = self.model.get_window_indices(self.current_start_sec, self.sleep_epoch_sec)
+        else:
+            start_idx, end_idx, _, _ = self.model.get_epoch_indices(self.current_start_sec)
         if start_idx != payload["start_idx"] or end_idx != payload["end_idx"]:
             return
 
@@ -664,10 +943,12 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
 
         for row in self.channel_rows:
             row.spec_plot.clear()
+            self._set_default_bottom_ticks(row.spec_plot)
             row.spec_plot.setLabel("bottom", "Time (s)" if self.spec_mode == "Spectrogram" else "Frequency (Hz)")
             spectrum = payload["spectra"].get(row.channel)
 
             if spectrum is None:
+                row.spec_plot.getPlotItem().setLogMode(False, False)
                 placeholder = pg.TextItem("No spectrum", color=(100, 116, 139), anchor=(0.5, 0.5))
                 row.spec_plot.addItem(placeholder)
                 row.spec_plot.setXRange(0.0, 1.0)
@@ -684,6 +965,40 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
                 row.spec_plot.plot(freq, power, pen=pg.mkPen("#2563EB", width=1.0))
                 max_f = float(freq[-1]) if len(freq) else 120.0
                 row.spec_plot.setXRange(0.0, min(120.0, max_f if max_f > 0 else 120.0), padding=0.0)
+            elif spectrum["kind"] == "SleepBands":
+                row.spec_plot.getPlotItem().setLogMode(False, False)
+                row.spec_plot.setLabel("left", "Relative Power (%)")
+                row.spec_plot.setLabel("bottom", "Band")
+
+                bands = spectrum["bands"]
+                relative = np.asarray(spectrum["relative_power"], dtype=float) * 100.0
+                x_pos = np.arange(len(bands), dtype=float)
+                colors = ["#2563EB", "#0D9488", "#F59E0B", "#7C3AED", "#64748B"]
+                ticks = [(float(i), bands[i]) for i in range(len(bands))]
+                row.spec_plot.getPlotItem().getAxis("bottom").setTicks([ticks])
+
+                for i, value in enumerate(relative):
+                    bar = pg.BarGraphItem(
+                        x=[float(x_pos[i])],
+                        height=[float(value)],
+                        width=0.68,
+                        brush=pg.mkBrush(colors[i % len(colors)]),
+                        pen=pg.mkPen("#FFFFFF", width=0.8),
+                    )
+                    row.spec_plot.addItem(bar)
+                    label = pg.TextItem(f"{value:.0f}%", color=(15, 23, 42), anchor=(0.5, 1.0))
+                    label.setPos(float(x_pos[i]), min(98.0, float(value) + 5.0))
+                    row.spec_plot.addItem(label)
+
+                info = (
+                    f"Dominant: {spectrum['dominant_band']} | "
+                    f"Theta/Alpha: {self._format_ratio(spectrum['theta_alpha_ratio'])}"
+                )
+                summary = pg.TextItem(info, color=(51, 65, 85), anchor=(0.0, 0.0))
+                summary.setPos(-0.45, 95.0)
+                row.spec_plot.addItem(summary)
+                row.spec_plot.setXRange(-0.6, max(4.6, len(bands) - 0.4), padding=0.0)
+                row.spec_plot.setYRange(0.0, 100.0, padding=0.0)
             else:
                 row.spec_plot.getPlotItem().setLogMode(False, False)
                 row.spec_plot.setLabel("left", "Freq (Hz)")
@@ -717,7 +1032,10 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
                     row.spec_placeholder = placeholder
 
         self._last_applied_token = token
-        self._set_status("Ready")
+        if self.spec_mode == "Sleep Bands":
+            self._set_status(f"Ready | Sleep band window: {start_t:.2f}-{end_t:.2f}s")
+        else:
+            self._set_status("Ready")
 
     def _on_overview_clicked(self, event):
         if not self.model.has_data:
@@ -744,6 +1062,8 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
         self._request_render(heavy=True)
 
     def _on_open(self):
+        if self._is_loading:
+            return
         file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
             self,
             "Select EEG file",
@@ -752,18 +1072,14 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
         )
         if not file_path:
             return
-        try:
-            self.load_data(file_path)
-        except Exception as exc:
-            self._render_empty(f"Failed to load: {exc}")
+        self.load_data(file_path)
 
     def _on_refresh(self):
+        if self._is_loading:
+            return
         if not self.model.data_file:
             return
-        try:
-            self.load_data(self.model.data_file)
-        except Exception as exc:
-            self._render_empty(f"Failed to refresh: {exc}")
+        self.load_data(self.model.data_file)
 
     def _on_prev(self):
         if not self.model.has_data or self.model.total_epochs <= 1:
@@ -812,8 +1128,13 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
         self._request_render(heavy=False)
 
     def _on_manual_y_changed(self, value):
-        self.manual_y_min = self.y_min_spin.value()
-        self.manual_y_max = self.y_max_spin.value()
+        if self._ignore_y_signal:
+            return
+        channel = self._selected_y_channel()
+        if channel is None:
+            return
+        self.selected_y_channel = channel
+        self.channel_y_ranges[channel] = (self.y_min_spin.value(), self.y_max_spin.value())
         if not self.auto_y_axis:
             self._request_render(heavy=False)
 
@@ -822,7 +1143,14 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
             return
         ch = item.data(QtCore.Qt.UserRole) or item.text()
         self.channel_states[ch] = item.checkState() == QtCore.Qt.Checked
+        if item.checkState() == QtCore.Qt.Checked:
+            self.channel_list.setCurrentItem(item)
         self._request_render(heavy=True)
+
+    def _on_channel_selection_changed(self, current, previous):
+        if self._ignore_channel_signal:
+            return
+        self._sync_y_controls_from_selected_channel()
 
     def _on_slider_value_changed(self, value):
         if self._ignore_slider or not self.model.has_data:
@@ -839,5 +1167,11 @@ class EEGViewerWindow(QtWidgets.QMainWindow):
         self._closed = True
         if self._poll_timer is not None:
             self._poll_timer.stop()
+        try:
+            self.model.close()
+        except Exception:
+            pass
         self._executor.shutdown(wait=False, cancel_futures=True)
+        self._load_executor.shutdown(wait=False, cancel_futures=True)
+        self._overview_executor.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(event)
